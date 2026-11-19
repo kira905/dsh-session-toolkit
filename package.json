@@ -1,6 +1,6 @@
 {
   "name": "@kira905/dsh-session-toolkit",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Session-lifecycle toolkit for DeepSeek Harness: handoff fact collection, model-facing session tails, cross-machine session landing, context pressure check, session axis marks, and inactive-session archiving. Zero runtime dependencies.",
   "keywords": [
     "dsh",
@@ -48,7 +48,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "check": "node --check src/relay-facts.mjs && node --check src/session-tail-for-llm.mjs && node --check src/dsh-sessions-land.mjs && node --check src/context-check.mjs && node --check src/session-axis-set.mjs && node --check src/archive-inactive-sessions.mjs && node --check src/lib/dsh-home.mjs && node --check src/lib/session-file-name.mjs && node --check src/lib/sessions-land-skip.mjs && node --check src/lib/dsh-rpc-client.mjs && node --check src/lib/archive-meta-store.mjs && node --check src/lib/projcache-read.mjs && node --check src/lib/zstd-frames.mjs"
+    "check": "node --check src/relay-facts.mjs && node --check src/session-tail-for-llm.mjs && node --check src/dsh-sessions-land.mjs && node --check src/context-check.mjs && node --check src/session-axis-set.mjs && node --check src/archive-inactive-sessions.mjs && node --check src/lib/dsh-home.mjs && node --check src/lib/session-file-name.mjs && node --check src/lib/sessions-land-skip.mjs && node --check src/lib/dsh-rpc-client.mjs && node --check src/lib/dsh-host-credential.example.mjs && node --check src/lib/archive-meta-store.mjs && node --check src/lib/projcache-read.mjs && node --check src/lib/zstd-frames.mjs"
   },
   "license": "AGPL-3.0-only",
   "publishConfig": {

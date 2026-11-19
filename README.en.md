@@ -319,7 +319,47 @@ const { status, body } = await hostRpc('http://127.0.0.1:3080', 'session.list', 
   **optional** host credential module — absent in public environments, which simply means "no
   credential". **This module reads no files and touches no home directory.**
 - Exports: `hostRpc` / `hostRpcJson` / `hostRpcValue` / `hostCookie` / `clearCookieCache` /
-  `detectStack` / `ENDPOINT_TABLE` / `REMOVED_ENDPOINTS`.
+  `detectStack` / `explainRpcFailure` / `hasHostCredential` / `ENDPOINT_TABLE` / `REMOVED_ENDPOINTS`.
+- A failure is no longer a bare status code: `hostRpcValue` and the three CLIs route 401s through
+  `explainRpcFailure()`, which names which credential source is missing, what to do about it, and
+  quotes the upstream error verbatim.
+
+### 4.10a How to provide credentials on a real host (when a CLI answers 401)
+
+Since 0.1.5 the `/api` channel carries a cookie gate: without a valid cookie everything is `401`.
+**"The GUI opens" does not mean "the CLI can connect"** — the browser trades a launch token for a
+cookie, while a CLI has to sign one itself, and the signing secret lives only in the host's own
+credential file.
+
+The public package deliberately does **not** ship a credential reader (that part is host-specific),
+so after a clean install the third source does not exist. Priority: explicit argument >
+`DSH_RPC_COOKIE_SECRET` > **local credential module**. Long-lived machines should use the third —
+the first two are for CI / one-shot containers / temporary debugging: an env var lands in shell
+history and is readable by other processes on the same machine.
+
+**Three steps**:
+
+1. **Copy the template and drop the suffix**: copy `src/lib/dsh-host-credential.example.mjs` to
+   `dsh-host-credential.mjs` in the **same directory**. Only that file name is probed at runtime;
+   the template itself is never read.
+2. **Prove "no credential" does not crash**: run
+   ```js
+   import { readSigningSecret } from './src/lib/dsh-host-credential.mjs'
+   console.log(readSigningSecret() === undefined ? 'no credential' : 'got it')   // this line only — never the secret
+   ```
+   It reads `records["client-connection/browser-session"].payload.secret` from
+   `<DSH_HOME>/.credentials.yaml`. A missing file or an unexpected shape returns `undefined`
+   (= "no credential") and never throws. Your host version may use a different key path — **verify on
+   the machine before copying**, do not take this repository's implementation on faith.
+3. **Prove it end to end with a read-only CLI**: `dsh-context-check --all` (or `--json`). Output
+   means it works; a remaining 401 now prints *why* and *what to do* instead of a bare status code.
+
+**Three red lines — keep them when you copy**: **never print the secret · never persist it · never
+put it in a log.**
+
+⚠️ **Upgrades**: the module lives inside the package, so `npm install` / an upgrade overwrites it —
+copy it again afterwards, or keep it outside the package and inject it with
+`hostCookie(base, { cookieSecret })`.
 
 ### 4.11–4.13 The three archive shared libs
 
@@ -386,6 +426,7 @@ dsh-session-toolkit/
 │     ├─ session-file-name.mjs   session log file-name truth source
 │     ├─ sessions-land-skip.mjs  skip decision + state file
 │     ├─ dsh-rpc-client.mjs      host RPC client (publishable)
+│     ├─ dsh-host-credential.example.mjs  local-credential **template** (never probed at runtime)
 │     ├─ archive-meta-store.mjs  archive metadata store (cache + lock + atomic write)
 │     ├─ projcache-read.mjs      single policy for projcache reads/writes
 │     └─ zstd-frames.mjs         zstd multi-frame splitting (strict parsing)
@@ -409,7 +450,9 @@ dsh-session-toolkit/
   default ships here, and a missing argument fails closed (nothing is archived).
 - `lib/dsh-rpc-client.mjs` carries **no built-in credential** in a public environment. Features that
   need host RPC (`context-check`, `session-axis-set`, the running-session query behind
-  `--synced-only`) require an explicit `cookieSecret` or `DSH_RPC_COOKIE_SECRET`; without one they
-  **fail loudly** instead of silently returning empty results.
+  `--synced-only`) require the local credential module (§4.10a), an explicit `cookieSecret`, or
+  `DSH_RPC_COOKIE_SECRET`. Without one they **fail loudly** (naming the missing source) instead of
+  silently returning empty results — which matters most for `--synced-only`: an empty running list
+  would let the archiver treat live sessions as inactive.
 - `lib/archive-meta-store.mjs` is an **accelerating cache**, not a source of truth; on a corrupt store
   the write path fails closed (no overwrite) and `recoverFromBackup()` restores from a `.bak`.

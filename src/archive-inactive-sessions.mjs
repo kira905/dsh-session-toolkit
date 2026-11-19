@@ -14,7 +14,7 @@
 import { readFileSync, statSync, mkdirSync, writeFileSync, cpSync, rmSync, existsSync } from 'node:fs';
 // 本件依赖**可发布**的 RPC 客户端件：宿主凭据由该件经「可选依赖探测（宿主专有凭据件，
 // 不发布）+ 显式 / env 注入」取用；本件不静态 import 任何凭据通道件。
-import { hostRpc, hostRpcJson } from './lib/dsh-rpc-client.mjs';
+import { hostRpc, hostRpcJson, explainRpcFailure } from './lib/dsh-rpc-client.mjs';
 // 会话日志文件名判据：**唯一真源**。写死 `session.jsonl.zstd`
 // 会让本脚本对换代后的活跃树（0.1.5 起全是 `session.v3.jsonl.zstd`）"一个会话都看不见"。
 import { collectSessionFilesByDir, listSessionFilesInDir } from './lib/session-file-name.mjs';
@@ -117,7 +117,12 @@ function buildRepoIndex(repoRoot) {
 async function fetchRunningSessionIds() {
   // 0.1.5 换线（2026-09-22）：旧点号端点已失效 → 共享适配层（新线 + cookie，旧线自动回落）
   const { status, body: j } = await hostRpc(HOST_API, 'session.list', {}, { timeoutMs: 20_000 });
-  if (j?.result === undefined) throw new Error(`session.list HTTP ${status}`);
+  // ⚠️ 这里原先是 `if (j?.result === undefined) throw`，但 401 的响应体**带** result
+  //    （`{result:{ok:false,error:{code:'parse',message:'unauthorized'}}}`）⇒ 判据不成立，
+  //    函数会返回空集合，调用方据此认为"没有会话在跑" —— 那是 fail-open：无凭据环境里
+  //    归档器会把正在跑的会话一起归档。改成 `ok !== true` ⇒ 无凭据直接抛（fail-closed），
+  //    并把原因说清楚。
+  if (j?.result?.ok !== true) throw new Error(explainRpcFailure({ status, body: j }));
   const items = j?.result?.value?.items ?? [];
   return new Set(items.filter((x) => x && x.running === true).map((x) => x.sessionId));
 }

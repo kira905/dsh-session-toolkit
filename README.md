@@ -323,7 +323,29 @@ const { status, body } = await hostRpc('http://127.0.0.1:3080', 'session.list', 
 
 - 兼容 0.1.4（点号端点）与 0.1.5+（路径段 + `args` 包装）双栈；wire 参数名自适应学习。
 - cookie 三个来源：① `hostCookie(base, { cookieSecret })` 显式 ② `DSH_RPC_COOKIE_SECRET` ③ **可选**宿主凭据件（公开环境不存在 ⇒ 无凭据）。**本件不读文件、不碰家目录。**
-- 导出面：`hostRpc` / `hostRpcJson` / `hostRpcValue` / `hostCookie` / `clearCookieCache` / `detectStack` / `ENDPOINT_TABLE` / `REMOVED_ENDPOINTS`。
+- 导出面：`hostRpc` / `hostRpcJson` / `hostRpcValue` / `hostCookie` / `clearCookieCache` / `detectStack` / `explainRpcFailure` / `hasHostCredential` / `ENDPOINT_TABLE` / `REMOVED_ENDPOINTS`。
+- 失败不再只给状态码：`hostRpcValue` 与三个 CLI 在 401 时走 `explainRpcFailure()`，把「缺的是哪条来源」「怎么补」和上游原始错误一起打出来。
+
+### 4.10a 在真实主机上怎么提供凭据（CLI 打 RPC 报 401 时看这里）
+
+`/api` 通道从 0.1.5 起带 cookie 鉴权门：没有合法 cookie 一律 `401`。**「浏览器能打开 GUI」不代表「CLI 能连」** —— 浏览器是用启动 token 换 cookie 的，CLI 得自己签一枚，而签名密钥只存在于宿主自己的凭据文件里。
+
+公开包**不发布**凭据解析件（那是宿主专有的），所以干净安装后第三条密钥来源并不存在。三条来源的优先级：显式参数 > `DSH_RPC_COOKIE_SECRET` > **本机凭据件**。长期运行的机器请走第三条 —— 前两条是给 CI / 一次性容器 / 临时排障的：env 会进 shell 历史，也会被同机进程读到。
+
+**三步**：
+
+1. **拷模板改名**：把 `src/lib/dsh-host-credential.example.mjs` 拷成**同目录**的 `dsh-host-credential.mjs`（去掉 `.example`）。运行时只在**这个文件名**上做可选依赖探测，模板本身一行都不被读。
+2. **确认「没有凭据」时不崩**：先跑
+   ```js
+   import { readSigningSecret } from './src/lib/dsh-host-credential.mjs'
+   console.log(readSigningSecret() === undefined ? '无凭据' : '拿到了')   // 只打这一句，别打密钥
+   ```
+   它读 `<DSH_HOME>/.credentials.yaml` 里 `records["client-connection/browser-session"].payload.secret`。**读不到 / 格式不对一律返回 `undefined`（= 无凭据），绝不抛**。你的宿主版本键路径可能不同 —— **先在机器上验一遍再抄**，别照抄本仓的写法（模板头部写了怎么验）。
+3. **跑一条只读 CLI 验通**：`dsh-context-check --all`（或 `--json`）。有输出就是通了；仍然 401 就直接读它打出来的那句话 —— 现在它会说清缺哪条来源、下一步该做什么，而不是一个裸状态码。
+
+**三条红线（拷走请原样保留）**：**不打印密钥 · 不落盘 · 不进日志**。
+
+⚠️ **升级注意**：`dsh-host-credential.mjs` 放在包里，`npm install` / 升级会把它覆盖掉 ⇒ 升级后重拷一次；或者把它放在包外，用 `hostCookie(base, { cookieSecret })` 显式注入。
 
 ### 4.11–4.13 归档三个共享 lib
 
@@ -384,6 +406,7 @@ dsh-session-toolkit/
 │     ├─ session-file-name.mjs   会话日志文件名判据真源
 │     ├─ sessions-land-skip.mjs  跳过落地判据 + 状态文件
 │     ├─ dsh-rpc-client.mjs      宿主 RPC 客户端（可发布件）
+│     ├─ dsh-host-credential.example.mjs  本机凭据件**模板**（不参与运行时探测）
 │     ├─ archive-meta-store.mjs  归档元数据库（缓存 + 锁 + 原子写）
 │     ├─ projcache-read.mjs      projcache 读写口径统一入口
 │     └─ zstd-frames.mjs         zstd 多帧拆帧（严格结构解析）
@@ -404,7 +427,8 @@ dsh-session-toolkit/
 - `archive-inactive-sessions.mjs --synced-only` **必须**显式给 `--synced-repo`：本仓不内置任何机器特定路径，
   缺参即 fail-closed（一个都不归档）。
 - `lib/dsh-rpc-client.mjs` 在公开环境**没有内置凭据**：需要宿主 RPC 的功能（`context-check` /
-  `session-axis-set` / `--synced-only` 的 running 会话查询）要靠显式 `cookieSecret` 或
-  `DSH_RPC_COOKIE_SECRET` 注入；没有凭据时它们**明确报错**，不会静默返回空结果。
+  `session-axis-set` / `--synced-only` 的 running 会话查询）要靠本机凭据件（见 §4.10a）、显式 `cookieSecret`
+  或 `DSH_RPC_COOKIE_SECRET` 注入。没有凭据时它们**明确报错**（并说清缺哪一条来源），
+  不会静默返回空结果 —— 这条对 `--synced-only` 尤其要紧：空的 running 列表会让归档器误以为没有会话在跑。
 - `lib/archive-meta-store.mjs` 是**加速缓存**，不是权威源；库损坏时写侧 fail-closed（不覆盖），
   可用 `recoverFromBackup()` 从 `.bak` 恢复。

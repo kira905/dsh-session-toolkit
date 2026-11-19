@@ -6,6 +6,48 @@
 
 ---
 
+## 未发布（Unreleased）
+
+### 修复
+
+- **`session-tail-for-llm.mjs` 对换代后的会话文件整条失明**（issue #1 · 外部上报）：`findSessionFile()` 的目录命中判据
+  写死字符串 `session.jsonl.zstd`，而宿主 0.1.5 / 0.2.x 起分别写 `session.v3` / `session.v4.jsonl.zstd`
+  ⇒ 真实会话一个都找不到（`ok:false, reason:"session-file-not-found"`）。现改走同包真源
+  `src/lib/session-file-name.mjs` 的 `isSessionFileName()`（前缀 + 代际，认任意 `session.vN`，换代免改）。
+  同包的 `archive-inactive-sessions.mjs` 早已迁到真源，本件是**漏迁的那一个**。
+- **非 JSON 模式失败不再「空输出 + rc=1」**：失败时往 stderr 打
+  `[session-tail-for-llm] ✗ reason=<reason>（会话 <sid>）`，`reason=` 是字面量可直接 grep，
+  排障不必再加 `--json` 复现一遍。
+- **CLI 在无凭据环境下只报「形状不对」，连 401 都不提**（issue #2 · 外部上报）：`/api` 的 401 响应体**带** `result`
+  （`{"result":{"ok":false,"error":{"code":"parse","message":"unauthorized"}}}`），而 `context-check` /
+  `archive-inactive-sessions` 的判据写的是 `if (j?.result === undefined) throw` ⇒ 判据不成立，直接落进后面的
+  「unexpected response shape」，报一句和凭据毫无关系的话。现改为判 `result.ok !== true`，并统一走新增的
+  `explainRpcFailure()`：说清缺的是哪条密钥来源（本机凭据件 / env）、怎么补、上游原始响应是什么。
+- **`archive-inactive-sessions.mjs` 无凭据时 fail-open**（issue #2 连带发现，比上面那条更危险）：
+  `fetchRunningSessionIds()` 在同一判据下返回**空集合**，调用方据此认为「没有会话在跑」——
+  在无凭据的真实主机上，归档器会把**正在跑**的会话一起归档。改成 `ok !== true` 直接抛（fail-closed）。
+
+### 新增
+
+- **`session-tail-for-llm.mjs --self-test`**：纯夹具自检（零生产写入、零网络），22 条断言。夹具按**现行世代**
+  造 `session.v4.jsonl.zstd`，另含未来世代 `session.v5.jsonl.zstd`、旧名回归、`.bak` 与明文形态否定用例、
+  多帧解帧计数、端到端 `ok:true` 且 `file` 指向 v4、失败面 stderr 可见性。
+  实测：**修前 PASS 11 / FAIL 11**（v4 / v5 / 归档回落 / 端到端 / stderr 全红）→ **修后 PASS 22 / FAIL 0**。
+  这条自检的存在本身也是修复的一部分 —— 旧版没有 `--self-test`，夹具世代落后于真会话时**无绿可假、也无红可报**。
+- **`src/lib/dsh-host-credential.example.mjs`（本机凭据件模板 · 运行时一行都不探测它）**（issue #2）：
+  读 `<DSH_HOME>/.credentials.yaml` 的 `records["client-connection/browser-session"].payload.secret`，
+  导出 `readSigningSecret(): string | undefined`（读不到 / 格式不对 ⇒ `undefined` = 无凭据，绝不抛）。
+  头注释写死三条红线（**不打印密钥 · 不落盘 · 不进日志**）、「优先本机凭据件，env 仅 CI / 临时用」、
+  以及「先验接口再抄」。零第三方依赖（缩进级 YAML 扫描，不引解析器）。
+- **`explainRpcFailure()` / `hasHostCredential()` / `rpcClientSelfTest()`**（`lib/dsh-rpc-client.mjs`）：
+  401 的人话解释分两套口径（**没有可用密钥** ⇒ 教你怎么补；**有密钥但被拒** ⇒ 查 authority / 轮换），
+  非 401 则带状态码 + 上游错误码。`rpcClientSelfTest()` = 16 条**纯内存**断言（假 fetch + 显式 `hasSecret`，
+  不依赖宿主是否拷过凭据件 —— 这正是 issue #1 那条「自测绿、实机哑」的反面），挂在
+  `session-axis-set --self-test` 的 ③ 段。
+- README 新增 **4.10a「在真实主机上怎么提供凭据」**：拷模板改名 → 确认无凭据时不崩 → 跑一条只读 CLI 验通。
+
+---
+
 ## v0.1.1 — 2026-10-19
 
 补发批：把三个**生命周期入口**及其依赖闭包并入本仓（v0.1.0 只发了六件）。

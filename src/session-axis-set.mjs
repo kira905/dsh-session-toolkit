@@ -15,7 +15,7 @@
 import http from 'node:http';
 // 本件依赖**可发布**的 RPC 客户端件：宿主凭据由该件经「可选依赖探测（宿主专有凭据件，
 // 不发布）+ 显式 / env 注入」取用；本件不静态 import 任何凭据通道件。
-import { hostRpc } from './lib/dsh-rpc-client.mjs';
+import { hostRpc, explainRpcFailure, rpcClientSelfTest } from './lib/dsh-rpc-client.mjs';
 import { cliGuard } from './cli-args.mjs';
 
 const BASE = process.env.DSH_BASE_URL || 'http://localhost:3080';
@@ -68,7 +68,8 @@ async function rpc(baseUrl, method, payload) {
   // 旧主包自动回落）。返回语义不变：成功给 result.value，失败抛错。
   const { status, body } = await hostRpc(baseUrl, method, payload, { timeoutMs: 20_000 });
   if (status !== 200 || body?.result?.ok === false) {
-    throw new Error(`${method} 失败：HTTP ${status} ${JSON.stringify(body?.result?.error ?? body).slice(0, 200)}`);
+    // 401 一律走 explainRpcFailure（原因 + 怎么补凭据）；其它状态码它也会带上上游错误码。
+    throw new Error(`${method} 失败：${explainRpcFailure({ status, body })}`);
   }
   return body?.result?.value ?? body;
 }
@@ -116,6 +117,9 @@ const selfTest = async () => {
   await rpc(url, 'session.rename', { sessionId: 's-x', title: want });
   ok('apply 发出 rename 且标题更新', calls.length === 1 && cur === '【续】主线A', JSON.stringify({ calls: calls.length, cur }));
   srv.close();
+  console.log('=== ③ 凭据缺失时的失败面（issue #2：不许是裸 401）===');
+  const rpcSelf = await rpcClientSelfTest();
+  pass += rpcSelf.pass; fail += rpcSelf.fail;
   console.log(`=== 汇总：PASS ${pass} / FAIL ${fail} ===`);
   process.exitCode = fail ? 1 : 0;
 };

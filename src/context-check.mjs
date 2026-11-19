@@ -18,7 +18,7 @@
 import process from 'node:process';
 // 本件依赖**可发布**的 RPC 客户端件：宿主凭据由该件经「可选依赖探测（宿主专有凭据件，
 // 不发布）+ 显式 / env 注入」取用；本件不静态 import 任何凭据通道件。
-import { hostRpc, hostRpcJson } from './lib/dsh-rpc-client.mjs';
+import { hostRpc, explainRpcFailure } from './lib/dsh-rpc-client.mjs';
 import { cliGuard } from './cli-args.mjs';
 
 const SPEC = {
@@ -55,9 +55,12 @@ async function fetchSessions() {
   // 0.1.5 换线（2026-09-22）：旧 POST /api/session.list 已失效（无 cookie 401）→ 共享适配层。
   // 适配层自带 cookie 自签 + 端点斜杠化 + args 包装，并对旧主包自动回落点号形态。
   const { status, body: j } = await hostRpc(URL_BASE, 'session.list', {}, { timeoutMs: 20_000 });
-  if (j?.result === undefined) throw new Error(`HTTP ${status}`);
+  // ⚠️ 401 的响应体里**有** result（`{result:{ok:false,error:{code:'parse',message:'unauthorized'}}}`），
+  //    所以判据必须是 `ok !== true`，不能只看 result 在不在 —— 否则 401 会掉进下面的
+  //    "shape 不对"，报一句和凭据毫无关系的话（实测踩过）。
+  if (j?.result?.ok !== true) throw new Error(explainRpcFailure({ status, body: j }));
   const items = j?.result?.value?.items;
-  if (!Array.isArray(items)) throw new Error('unexpected response shape');
+  if (!Array.isArray(items)) throw new Error('unexpected response shape: result.value.items 不是数组');
   return items;
 }
 

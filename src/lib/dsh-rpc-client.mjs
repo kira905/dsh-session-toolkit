@@ -207,6 +207,62 @@ function secretFingerprint(opts) {
 }
 
 /**
+ * 当前进程到底有没有签名密钥（**只判有无，绝不返回 / 打印密钥本身**）。
+ * 三条来源任一命中即为 true：显式参数 · env `DSH_RPC_COOKIE_SECRET` · 本机凭据件。
+ * @returns {boolean} 能否签出 cookie。
+ */
+export function hasHostCredential() {
+  return secretFingerprint({}) !== 'none';
+}
+
+/**
+ * 把一次失败的 RPC 结果翻成**一句能照着做的人话**（issue #2 的正面修法）。
+ *
+ * 背景：公开包里第三条密钥来源（可选依赖 `./dsh-host-credential.mjs`）刻意不存在，
+ * 于是真实主机上全部 CLI 打 `/api` 一律 401 —— 而调用点原样 `throw new Error('HTTP 401')`，
+ * 用户看到的是一个既没有原因也没有出路的裸状态码。这里把**原因 + 修法**说全。
+ *
+ * 红线：本函数**不打印、不返回密钥**，只报「有 / 没有」。
+ *
+ * @param {{status?: number, body?: any, request?: string}} result - `hostRpc` 的返回值。
+ * @param {{hasSecret?: boolean}} [opts] - `hasSecret` 显式覆盖（自检/夹具用）。
+ * @returns {string} 人话失败描述。
+ */
+export function explainRpcFailure(result, opts = {}) {
+  const status = Number(result?.status ?? 0);
+  const body = result?.body;
+  // 三种实测形状都要认：新线 `{result:{ok:false,error:{code,message}}}`、
+  // 旧线/网关裸 `{code,message}`、以及 `{error:{...}}`。
+  const err = body?.result?.error ?? body?.error
+    ?? (body !== null && typeof body === 'object' && typeof body.code === 'string' ? body : undefined);
+  let detail;
+  try {
+    detail = err
+      ? `${err.code ?? 'error'}${err.message ? `: ${String(err.message).slice(0, 200)}` : ''}`
+      : String(JSON.stringify(body ?? null) ?? 'no body').slice(0, 200);
+  } catch {
+    detail = 'unreadable body';
+  }
+  const hasSecret = typeof opts.hasSecret === 'boolean' ? opts.hasSecret : Boolean(resolveSecretB64(opts));
+
+  if (status === 401) {
+    if (!hasSecret) {
+      return 'HTTP 401 —— 这台机器上没有可用的签名密钥：包内没有 dsh-host-credential.mjs，'
+        + '环境变量 DSH_RPC_COOKIE_SECRET 也没设。'
+        + '「GUI 能打开」不代表「CLI 能连」：浏览器是用启动 token 换 cookie 的，CLI 必须自己签一枚。'
+        + '修法见 README「在真实主机上怎么提供凭据」：把 src/lib/dsh-host-credential.example.mjs '
+        + '拷成同目录的 dsh-host-credential.mjs（临时场合可用 export DSH_RPC_COOKIE_SECRET=<base64 密钥>）。'
+        + ` 原始响应：${detail}`;
+    }
+    return 'HTTP 401 —— 有密钥但被拒：cookie 与 authority 绑定（主机名 + 端口要和请求地址逐字相同），'
+      + '也可能是密钥已轮换。先 clearCookieCache() 重试；仍 401 就核对 '
+      + '<DSH_HOME>/.credentials.yaml 里 records["client-connection/browser-session"].payload.secret '
+      + `是不是同一枚。 原始响应：${detail}`;
+  }
+  return `HTTP ${status}${detail ? ` — ${detail}` : ''}`;
+}
+
+/**
  * 取 0.1.5 /api 通道的合法会话 cookie。无密钥（旧主包或未初始化）时返回 null → 调用方走旧形态。
  *
  * 密钥来源（优先级）：`opts.cookieSecret`（显式） > env `DSH_RPC_COOKIE_SECRET` > **可选**本机凭据件。
@@ -371,10 +427,11 @@ export async function hostRpcJson(baseUrl, legacyMethod, payload = {}, opts = {}
 
 /** 便捷封装：取 result.value，失败抛（与旧工具 `rpc()` 助手语义一致）。 */
 export async function hostRpcValue(baseUrl, legacyMethod, payload = {}, opts = {}) {
-  const { status, body, request } = await hostRpc(baseUrl, legacyMethod, payload, opts);
+  const r = await hostRpc(baseUrl, legacyMethod, payload, opts);
+  const { status, body, request } = r;
   if (body?.result?.ok === true) return body.result.value;
-  const err = body?.result?.error;
-  throw new Error(`${legacyMethod} failed: HTTP ${status} ${err ? `${err.code}: ${err.message}` : JSON.stringify(body)?.slice(0, 200)} (${request})`);
+  // 失败信息走 explainRpcFailure：401 这类"光看状态码没法修"的失败必须给出原因与修法。
+  throw new Error(`${legacyMethod} failed: ${explainRpcFailure(r, opts)} (${request})`);
 }
 
 /** 探测本机主包走的是哪条线：'new'(0.1.5+) | 'legacy'(<=0.1.4) | 'unknown'。 */
@@ -391,4 +448,62 @@ export async function detectStack(baseUrl, opts = {}) {
   }
 }
 
-export default { hostRpc, hostRpcJson, hostRpcValue, hostCookie, detectStack, clearCookieCache, ENDPOINT_TABLE, REMOVED_ENDPOINTS };
+/**
+ * `--self-test` 用的纯内存自检（issue #2 的可读失败面）。
+ *
+ * **零网络、零文件、零生产写入**：假 fetch 注入 + 显式 `hasSecret`，所以宿主上有没有
+ * 凭据件都不影响结论（这正是 issue #1 那条"自测绿、实机哑"的教训 —— 自检不许依赖
+ * 宿主的真实状态）。
+ *
+ * @returns {Promise<{pass: number, fail: number}>} 统计（调用方自行决定 exitCode）。
+ */
+export async function rpcClientSelfTest() {
+  let pass = 0; let fail = 0;
+  const ok = (n, c, extra = '') => { if (c) { pass++; console.log(`  PASS  ${n}`); } else { fail++; console.log(`  FAIL  ${n}${extra ? ` → ${extra}` : ''}`); } };
+  const unauthorized = { status: 401, body: { code: 'parse', message: 'unauthorized' } };
+
+  console.log('=== ① 无凭据 + 401 ⇒ 有原因、有出路（不是裸状态码）===');
+  const noSecret = explainRpcFailure(unauthorized, { hasSecret: false });
+  ok('★ 带 HTTP 401', noSecret.includes('401'));
+  ok('★ 指出缺的是本机凭据件', /dsh-host-credential/.test(noSecret));
+  ok('★ 指向 README 的修法一节', /README/.test(noSecret) && /怎么提供凭据/.test(noSecret));
+  ok('★ 给出 env 兜底', /DSH_RPC_COOKIE_SECRET/.test(noSecret));
+  ok('★ 保留原始响应码不吞掉', /parse: unauthorized/.test(noSecret));
+  ok('不把密钥当值塞进文案', !/secret\s*[:=]\s*\S{20,}/.test(noSecret));
+
+  console.log('=== ② 有凭据但被拒 ⇒ 换一套解释（别叫人去拷模板）===');
+  const withSecret = explainRpcFailure(unauthorized, { hasSecret: true });
+  ok('★ 走"有密钥但被拒"分支', /被拒/.test(withSecret));
+  ok('不再说"没有可用的签名密钥"', !/没有可用的签名密钥/.test(withSecret));
+  ok('给出 authority 与轮换两个检查方向', /authority/.test(withSecret) && /轮换/.test(withSecret));
+
+  console.log('=== ③ 非 401 ⇒ 状态码 + 上游错误码原样带出 ===');
+  const other = explainRpcFailure({ status: 404, body: { result: { ok: false, error: { code: 'not-found', message: 'no such endpoint' } } } }, { hasSecret: true });
+  ok('带 HTTP 404', other.includes('404'));
+  ok('带错误码', other.includes('not-found'));
+  ok('带错误消息', other.includes('no such endpoint'));
+
+  console.log('=== ④ 端到端：假 fetch 返 401，hostRpcValue 抛的就是人话 ===');
+  const secretB64 = Buffer.alloc(32, 7).toString('base64');
+  const fakeFetch = async () => ({
+    status: 401,
+    text: async () => JSON.stringify({ code: 'parse', message: 'unauthorized' }),
+  });
+  clearCookieCache();
+  let thrown;
+  try {
+    await hostRpcValue('http://127.0.0.1:1', 'session.list', {}, { fetchImpl: fakeFetch, cookieSecret: secretB64, timeoutMs: 1000 });
+  } catch (e) { thrown = e; }
+  ok('★ hostRpcValue 抛出（不再静默返回）', thrown instanceof Error);
+  ok('★ 抛错信息带可读原因', Boolean(thrown) && /被拒|没有可用的签名密钥/.test(thrown.message), String(thrown?.message ?? '').slice(0, 160));
+  ok('★ 抛错信息不含密钥值', Boolean(thrown) && !thrown.message.includes(secretB64));
+  ok('抛错信息仍带端点标识（可定位调用点）', Boolean(thrown) && thrown.message.includes('/api/session/list'));
+  clearCookieCache();
+
+  return { pass, fail };
+}
+
+export default {
+  hostRpc, hostRpcJson, hostRpcValue, hostCookie, detectStack, clearCookieCache,
+  explainRpcFailure, hasHostCredential, rpcClientSelfTest, ENDPOINT_TABLE, REMOVED_ENDPOINTS,
+};

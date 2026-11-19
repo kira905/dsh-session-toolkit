@@ -16,19 +16,22 @@
 //     ⇒ **不许改它的 200 字符截断行为**，本文件独立实现"给模型看"的渲染。
 //
 // ── 本文件的硬性质 ────────────────────────────────────────────────────────
-//   · **纯只读**：只读 `session.jsonl.zstd`，不写任何文件、不建锁、不动台账。
+//   · **纯只读**：只读会话日志（`session[.vN].jsonl.zstd`，跨世代），不写任何文件、不建锁、不动台账。
 //   · **可注入依赖**（home / now / fs 行为经 opts）⇒ 单测可完全隔离、不碰生产路径。
 //   · **预算是硬闸**：I/O ≤ maxBytes（默认 2 MB，从**帧边界**回退截取）· 解帧累计 ≤ budgetMs
 //     （默认 3000 ms）；任一超限 ⇒ `budgetTruncated=true` + `reason` 里写明是哪一类。
 //   · 进程退出**一律 `process.exitCode =`**（Windows 上强退会崩）。
 //   · 入口守卫**双方 realpath 后再比**（junction 场景下否则静默退出 0、无输出）。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 // 环境解析（home 口径）唯一真源 —— 不再自带副本
 import { resolveDshHome } from './lib/dsh-home.mjs';
+// 会话文件名判据（前缀 + 代际）唯一真源 —— **禁在本文件重造第二套判据**
+import { isSessionFileName } from './lib/session-file-name.mjs';
 
 export const TAIL_FOR_LLM_VERSION = '0.1.0';
 
@@ -61,7 +64,7 @@ function brief(v, n) {
 }
 
 /**
- * 定位会话日志（`session.jsonl.zstd`）。
+ * 定位会话日志（`session[.vN].jsonl.zstd` —— **跨世代**，判据真源 = lib/session-file-name.mjs）。
  * 匹配口径：目录/文件名**包含** sessionId（与既有排障工具一致，容忍 `sessions/<外键>/<sid>/…` 多级）。
  * 优先 `sessions/`，找不到再 `_archived-sessions/`。
  * @returns {{ok:boolean, file:string|null, searched:string[], reason?:string}}
@@ -78,7 +81,9 @@ export function findSessionFile(sessionId, opts = {}) {
     for (const e of ents) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) { if (depth < 4) walk(p, depth + 1); continue; }
-      if (e.name === 'session.jsonl.zstd' && p.includes(sid)) found.push(p);
+      // 文件名判据走真源（前缀 + 代际），**禁精确字符串比较** —— 写死旧名会让本工具对
+      // 换代后的活跃树一个会话都看不见（issue #1：0.2.x 起全是 `session.v4.jsonl.zstd`）。
+      if (isSessionFileName(e.name) && p.includes(sid)) found.push(p);
     }
   };
   for (const r of roots) walk(r);
@@ -275,16 +280,19 @@ export function isMainEntry(argv1 = process.argv[1]) {
 const USAGE = [
   'usage:',
   '  node session-tail-for-llm.mjs <会话id> [--turns N] [--max-bytes N] [--budget-ms N] [--home <DSH 根>] [--json]',
+  '  node session-tail-for-llm.mjs --self-test',
   '  # 给模型读的会话尾（只读；I/O ≤2 MB / 解帧 ≤3 s 硬预算；不截 200 字符）',
+  '  # --self-test：纯夹具自检（v4/v5 世代名 + 失败面），零生产写入',
 ].join('\n');
 
 export function parseTailArgv(argv) {
-  const o = { sid: null, turns: null, maxBytes: null, budgetMs: null, home: null, json: false, help: false };
+  const o = { sid: null, turns: null, maxBytes: null, budgetMs: null, home: null, json: false, help: false, selfTest: false };
   const VALUE_FLAGS = { '--turns': 'turns', '--max-bytes': 'maxBytes', '--budget-ms': 'budgetMs', '--home': 'home' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (VALUE_FLAGS[a]) { o[VALUE_FLAGS[a]] = argv[++i] ?? null; continue; }
     if (a === '--json') { o.json = true; continue; }
+    if (a === '--self-test') { o.selfTest = true; continue; }
     if (a === '-h' || a === '--help') { o.help = true; continue; }
     if (a.startsWith('--')) return { error: `unknown arg: ${a}` };
     if (o.sid === null) o.sid = a;
@@ -293,10 +301,137 @@ export function parseTailArgv(argv) {
   return o;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 自检（`--self-test` · 纯夹具 · **零生产写入**）
+//
+// ⚠️ 铁律：夹具的文件名必须照**现行世代**造（`session.v4.jsonl.zstd`，另加未来世代 v5）。
+//    issue #1 的教训正是这条：夹具按旧名 `session.jsonl.zstd` 造数据 ⇒ 文件名判据整条失明
+//    而自检全绿（假绿），要等外部真人上报才发现。**真会话在 v4 世代，夹具就必须是 v4。**
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** 夹具事件（固定时间戳 ⇒ 输出确定性）。形状对齐真实日志：session 头 → title → 两个 turn。 */
+function fixtureFrames(seq0 = 1) {
+  const t0 = 1_765_000_000_000;
+  const ev = (seq, type, data) => ({ v: 4, seq, time: t0 + seq * 1000, type, data });
+  return [
+    [ev(seq0, 'session', { app: 'fixture' }), ev(seq0 + 1, 'session/title', { title: '夹具会话' })],
+    [
+      ev(seq0 + 2, 'turn/start', {}),
+      ev(seq0 + 3, 'user/message', { content: [{ type: 'text', text: '第一问' }] }),
+      ev(seq0 + 4, 'assistant/message', { content: [{ type: 'text', text: '第一答' }] }),
+      ev(seq0 + 5, 'turn/end', { reason: 'stop' }),
+    ],
+    [
+      ev(seq0 + 6, 'turn/start', {}),
+      ev(seq0 + 7, 'user/message', { content: [{ type: 'text', text: '第二问' }] }),
+      ev(seq0 + 8, 'assistant/message', { content: [{ type: 'text', text: '第二答' }] }),
+      ev(seq0 + 9, 'turn/end', { reason: 'stop' }),
+    ],
+  ];
+}
+
+/** 写成**多帧** zstd（真实日志就是追加写多帧：一帧 ≈ 一次 flush 的一批事件）。 */
+function writeFixtureFile(file, frames) {
+  const parts = frames.map((f) => zstdCompressSync(Buffer.from(f.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8')));
+  fs.writeFileSync(file, Buffer.concat(parts));
+}
+
+/** 造夹具树（系统临时目录，用完即删；**不碰任何生产路径**）。 */
+function buildFixtureTree() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tail-selftest-'));
+  const home = path.join(root, '.dsh');
+  const sids = {
+    v4: 'session-11111111-1111-4111-8111-111111111111',
+    v5: 'session-22222222-2222-4222-8222-222222222222',
+    legacy: 'session-33333333-3333-4333-8333-333333333333',
+    bak: 'session-44444444-4444-4444-8444-444444444444',
+    plain: 'session-55555555-5555-4555-8555-555555555555',
+    archived: 'session-66666666-6666-4666-8666-666666666666',
+  };
+  const put = (rel, name, seq0) => {
+    const dir = path.join(home, rel);
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, name);
+    writeFixtureFile(f, fixtureFrames(seq0));
+    return f;
+  };
+  const live = (sid) => path.join('sessions', '--D-DSH--', sid);
+  const files = {
+    v4: put(live(sids.v4), 'session.v4.jsonl.zstd', 1),
+    v5: put(live(sids.v5), 'session.v5.jsonl.zstd', 1),
+    legacy: put(live(sids.legacy), 'session.jsonl.zstd', 1),
+    bak: put(live(sids.bak), 'session.v4.jsonl.zstd.bak', 1),
+    plain: put(live(sids.plain), 'session.v4.jsonl', 1),
+    archived: put(path.join('_archived-sessions', '--D-DSH--', sids.archived), 'session.v4.jsonl.zstd', 1),
+  };
+  return { root, home, files, sids };
+}
+
+/** 捕获 main() 的 stdout / stderr（自检里验"失败面有没有可见原因"）。 */
+function captureMain(argv) {
+  const out = []; const err = [];
+  const wOut = process.stdout.write; const wErr = process.stderr.write;
+  process.stdout.write = (c) => { out.push(String(c)); return true; };
+  process.stderr.write = (c) => { err.push(String(c)); return true; };
+  let rc;
+  try { rc = main(argv); } finally { process.stdout.write = wOut; process.stderr.write = wErr; }
+  return { rc, stdout: out.join(''), stderr: err.join('') };
+}
+
+/** `--self-test` 主流程。返回 rc（0 = 全绿，1 = 有红）。 */
+function selfTest() {
+  let pass = 0; let fail = 0;
+  const ok = (n, c, extra = '') => { if (c) { pass++; console.log(`  PASS  ${n}`); } else { fail++; console.log(`  FAIL  ${n}${extra ? ` → ${extra}` : ''}`); } };
+  const fx = buildFixtureTree();
+  try {
+    console.log('=== ① 目录命中判据（跨世代）===');
+    ok('旧世代 session.jsonl.zstd 认（回归）', findSessionFile(fx.sids.legacy, { home: fx.home }).ok === true);
+    const r4 = findSessionFile(fx.sids.v4, { home: fx.home });
+    ok('★ v4 session.v4.jsonl.zstd 认（现行世代）', r4.ok === true, `reason=${r4.reason}`);
+    const r5 = findSessionFile(fx.sids.v5, { home: fx.home });
+    ok('★ v5 session.v5.jsonl.zstd 认（未来世代，换代免改）', r5.ok === true, `reason=${r5.reason}`);
+    ok('归档树 _archived-sessions 里的 v4 也能回落找到', findSessionFile(fx.sids.archived, { home: fx.home }).ok === true);
+    ok('session.v4.jsonl.zstd.bak 不认（补丁备份不是会话）', findSessionFile(fx.sids.bak, { home: fx.home }).ok === false);
+    ok('明文 session.v4.jsonl 不认（另一套判据）', findSessionFile(fx.sids.plain, { home: fx.home }).ok === false);
+    ok('空 sid ⇒ reason=no-session-id', findSessionFile('', { home: fx.home }).reason === 'no-session-id');
+    ok('不存在的 sid ⇒ reason=session-file-not-found', findSessionFile('session-deadbeef-0000-4000-8000-000000000000', { home: fx.home }).reason === 'session-file-not-found');
+
+    console.log('=== ② 多帧解帧 ===');
+    const dec = decodeFrames(fs.readFileSync(fx.files.v4), { now: () => 0 });
+    ok('夹具是 3 帧', dec.frames === 3, String(dec.frames));
+    ok('坏帧 0 / 坏行 0', dec.badFrames === 0 && dec.badLines === 0, `badFrames=${dec.badFrames} badLines=${dec.badLines}`);
+    ok('解出 10 个事件', dec.records.length === 10, String(dec.records.length));
+
+    console.log('=== ③ 端到端（v4 真形态夹具）===');
+    const r = readSessionTail({ sessionId: fx.sids.v4, home: fx.home, maxTurns: 1 });
+    ok('ok:true', r.ok === true, String(r.reason));
+    ok('file 指向 session.v4.jsonl.zstd', path.basename(String(r.file ?? '')) === 'session.v4.jsonl.zstd', String(path.basename(String(r.file ?? ''))));
+    ok('records > 0', r.records > 0, String(r.records));
+    ok('maxTurns=1 ⇒ 只留最后一个 turn（含"第二问"、不含"第一问"）', r.text.includes('第二问') && r.text.includes('第一问') === false);
+    ok('lastEventAt 是 ISO 时间', typeof r.lastEventAt === 'string' && r.lastEventAt.endsWith('Z'), String(r.lastEventAt));
+    ok('小夹具不触发预算截断', r.budgetTruncated === false);
+
+    console.log('=== ④ 失败面（非 JSON 模式必须把 reason 打出来）===');
+    const bad = captureMain(['session-deadbeef-0000-4000-8000-000000000000', '--home', fx.home]);
+    ok('rc=1', bad.rc === 1, String(bad.rc));
+    ok('stdout 无正文（不再"空输出"冒充成功）', bad.stdout.trim() === '', JSON.stringify(bad.stdout));
+    ok('★ stderr 带 reason=session-file-not-found', bad.stderr.includes('reason=session-file-not-found'), JSON.stringify(bad.stderr));
+    const good = captureMain([fx.sids.v4, '--home', fx.home, '--turns', '2']);
+    ok('非 JSON 成功路径 rc=0 且有正文', good.rc === 0 && good.stdout.includes('会话尾'), `rc=${good.rc}`);
+    const asJson = captureMain([fx.sids.v4, '--home', fx.home, '--json']);
+    ok('JSON 模式 stdout 可解析且 ok:true', (() => { try { return JSON.parse(asJson.stdout).ok === true; } catch { return false; } })());
+  } finally {
+    try { fs.rmSync(fx.root, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+  console.log(`=== 汇总：PASS ${pass} / FAIL ${fail} ===`);
+  return fail ? 1 : 0;
+}
+
 export function main(argv = process.argv.slice(2)) {
   const a = parseTailArgv(argv);
   if (a.error) { process.stderr.write(a.error + '\n' + USAGE + '\n'); return 2; }
   if (a.help) { console.log(USAGE); return 0; }
+  if (a.selfTest) return selfTest();
   const sid = a.sid;
   if (!sid) { process.stderr.write(USAGE + '\n'); return 2; }
   const r = readSessionTail({
@@ -306,8 +441,15 @@ export function main(argv = process.argv.slice(2)) {
     budgetMs: a.budgetMs ? Number(a.budgetMs) : undefined,
     home: a.home ?? undefined,
   });
-  if (a.json) process.stdout.write(JSON.stringify(r, null, 2) + '\n');
-  else process.stdout.write(r.text + '\n');
+  if (a.json) {
+    process.stdout.write(JSON.stringify(r, null, 2) + '\n');
+  } else if (r.ok) {
+    process.stdout.write(r.text + '\n');
+  } else {
+    // 失败**必须**把原因打到 stderr（issue #1 小建议 ①）：原实现是「空输出 + rc=1」，
+    // 排障只能靠加 --json 复现，等于靠猜。带上 reason= 字面量，方便直接 grep。
+    process.stderr.write(`[session-tail-for-llm] ✗ reason=${r.reason ?? 'unknown'}（会话 ${r.sessionId || '?'}）\n`);
+  }
   return r.ok ? 0 : 1;
 }
 
